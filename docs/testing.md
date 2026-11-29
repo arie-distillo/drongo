@@ -71,3 +71,41 @@ cast sun shadows. Ground points that are not hidden by an object project exactly
 an object point at height h projects as `pixel_to_en(..., h_m=h)` predicts. H.264
 encoding uses ffmpeg (from `PATH`, or the `imageio-ffmpeg` package installed with `[testbed]`).
 A 1080p frame takes about 0.3 s to render, and a terrain about 2.5 GB of memory to generate.
+
+## Clips from telemetry-overlay footage
+
+Drone footage published with a telemetry HUD burnt into the picture can be turned into a clean
+clip with DJI telemetry:
+
+```bash
+python -m testbed.synth.from_overlay --video "DJI Telemetry Overlay.mp4" --layout dji_overlay --out overlay_clips
+python -m testbed.harness.run_video --video overlay_clips/embedded/DJI_Telemetry_Overlay.mp4 --sensor-w-mm 27.3375 --focal-mm 24
+```
+
+It reads the overlay with OCR (`tesseract` must be on `PATH`), crops the HUD away (symmetrically,
+so the principal point stays centred), and writes `srt/`, `embedded/`, a `<name>.camera.json` for the
+cropped picture, and `<name>.ocr.csv` with every raw reading. A layout (`LAYOUTS` in
+`testbed/synth/from_overlay.py`) gives the text regions, the clean picture area and the lens; only
+`dji_overlay` (DJI-style HUD with gimbal angles) and `dashware_bottom` (DashWare-style bottom
+bar: speed, altitude, heading, latitude, longitude) exist so far. `--start/--end` cut a window.
+
+When the overlay has no camera angles (`dashware_bottom`), they come from the picture: camera yaw is
+the aircraft heading; pitch and roll come from the horizon (a RANSAC line through the sky/ground
+edge, corrected for horizon dip at the flight height), so the camera must see the horizon. If the
+layout does not know the lens, the focal length is calibrated from turns: SIFT features on the
+distant ground before and after a turn, with steady heading at both ends, and the focal length for
+which a pure yaw by the heading change maps one onto the other (`--equiv-focal-mm` overrides it).
+Such overlays usually give altitude above the take-off point, not above the ground below.
+
+```bash
+python -m testbed.synth.from_overlay --video "Yuneec Q500 4K - Telemetry Overlay.mkv" --layout dashware_bottom \
+    --start 180 --end 240 --name yuneec_q500_bergstrasse --out demo_clips/overlay
+```
+
+OCR of a HUD font over live footage misreads often (3/5, 1/4, lost minus signs), sometimes for
+seconds at a time, so readings are accepted only if well formed, physically possible (a run of
+readings that jumps away from the rest faster than an aircraft can move is dropped), consistent
+with the local trajectory, and with the overlay's own redundancy (ASL - AGL constant; gimbal yaw tracking the
+aircraft heading). Accuracy is bounded by the overlay: 1e-5 deg positions, whole-degree gimbal
+angles (smoothed), unknown overlay-to-picture sync. Do not redistribute clips made from footage you
+do not hold the rights to.

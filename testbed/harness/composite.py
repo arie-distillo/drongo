@@ -8,13 +8,16 @@ computes for every frame, and telemetry - all synchronised to the video.
 Layout (default 1920x1080):
     +------------------------------+-------------+
     | input video                  | map         |
-    | (optional 10 m ground grid)  |             |
+    | (optional ground grid)       |             |
     +------------------------------+-------------+
     | telemetry plots + cursor     | readout     |
     +------------------------------+-------------+
 
-The map is north-up in metres around the first telemetry position (no
-basemap, so nothing about the place is implied). It shows the whole flight
+The map is north-up in metres around the clip's position, over web-map tiles
+(--basemap osm, esri for satellite imagery, none for synthetic clips whose
+coordinates are made up). OpenStreetMap tiles are cached in
+~/.cache/drongo/tiles; Esri tiles are never stored, and the map is marked as
+for personal checks only. It shows the whole flight
 path, the part flown so far, the drone and its heading, view lines to the
 footprint corners, and the current frame draped onto the ground inside its
 footprint, over a mosaic of earlier draped frames. Everything comes from the
@@ -156,10 +159,44 @@ def clipped_footprint(g, max_range_m: float) -> Optional[np.ndarray]:
     return np.array(out)
 
 
+def near_range_m(g) -> float:
+    """Distance from the drone to the nearest ground the camera sees."""
+    fp = g.footprint()
+    o = g.camera_enu_m[:2]
+    if fp is None:
+        return 0.0
+    c = np.asarray(fp.corners_en, float)
+    inside = cv2.pointPolygonTest(c.astype(np.float32), (float(o[0]), float(o[1])), False) >= 0
+    if inside:
+        return 0.0
+    d = []
+    for k in range(4):                                              # distance to each edge
+        a, b = c[k], c[(k + 1) % 4]
+        t = np.clip(np.dot(o - a, b - a) / max(np.dot(b - a, b - a), 1e-9), 0, 1)
+        d.append(np.linalg.norm(a + t * (b - a) - o))
+    return float(min(d))
+
+
+def grid_spec(g, min_px: float = 6.0) -> tuple[float, float]:
+    """Grid step and range for the video panel: lines are drawn only out to
+    the distance where successive lines are still `min_px` apart in depth
+    (row spacing ~ f*h*step/d^2), and the step grows when even that would
+    leave no grid in view (a near-level camera sees no ground close by)."""
+    f = g.intrinsics.fx
+    h = max(float(g.camera_enu_m[2]), 1.0)
+    d0 = near_range_m(g)
+    for step in (10.0, 20.0, 50.0, 100.0, 200.0, 500.0):
+        r = math.sqrt(f * h * step / min_px)
+        if r >= 1.5 * d0 + step:
+            return step, r
+    return step, r
+
+
 # ---------------------------------------------------------------------------- panels
 
 class MapPanel:
-    def __init__(self, clip: Clip, size, frames, max_range_m: float, proc_w: int):
+    def __init__(self, clip: Clip, size, frames, max_range_m: float, proc_w: int,
+                 basemap_source: Optional[str] = "osm", tile_cache: Optional[Path] = None):
         self.W, self.H = size
         self.R = max_range_m
         self.proc = (proc_w, int(round(clip.h * proc_w / clip.w)))
@@ -179,6 +216,18 @@ class MapPanel:
         self.A = np.array([[self.s, 0, self.W / 2 - self.s * cx],
                            [0, -self.s, (self.H + 40) / 2 + self.s * cy], [0, 0, 1.0]])
         self.base = np.full((self.H, self.W, 3), PANEL, np.uint8)
+        self.attribution = ""
+        self.note = ""
+        if basemap_source and basemap_source != "none":
+            from . import basemap
+            bg, attr, note = basemap.render(clip.frame, self.A, (self.W, self.H), basemap_source, tile_cache)
+            if bg is None:
+                print(f"    map background: no tiles from '{basemap_source}' (offline?); drawing without", flush=True)
+            else:
+                dim = 0.45 if basemap_source == "osm" else 0.25            # keep the track and footprint readable
+                self.base = cv2.addWeighted(bg, 1 - dim, self.base, dim, 0)
+                self.attribution = attr
+                self.note = note
         self._grid()
         self.mosaic = self.base.copy()
         self.track_px = self.px(clip.en)
@@ -210,12 +259,27 @@ class MapPanel:
         cv2.arrowedLine(self.base, (nx, ny + 28), (nx, ny), TEXT, 2, cv2.LINE_AA, tipLength=0.35)
         self.north_label = (nx - 6, ny + 30, "N")
 
-    def drape(self, target, frame_bgr, g, fp_en, alpha=1.0):
+    def drape(self, target, frame_bgr, g, r_max: float, r_min: float = 0.0, alpha=1.0):
+        """Warp the frame onto the map, limited to ground the picture really
+        covers (rows safely below the horizon), between r_min and r_max of the drone."""
         M = self.A @ g.H_ground_from_img()
         warped = cv2.warpPerspective(frame_bgr, M, (self.W, self.H), flags=cv2.INTER_LINEAR,
                                      borderMode=cv2.BORDER_CONSTANT)
-        mask = np.zeros((self.H, self.W), np.uint8)
-        cv2.fillPoly(mask, [np.round(self.px(fp_en)).astype(np.int32)], 255, cv2.LINE_AA)
+        h, w = frame_bgr.shape[:2]
+        cover = np.zeros((h, w), np.uint8)
+        hz = g.horizon_row_px()
+        top = 0 if hz is None else int(math.ceil(hz * h / g.intrinsics.img_h_px)) + 3
+        if top >= h:
+            return
+        cover[max(top, 0):, :] = 255
+        cover = cv2.erode(cover, np.ones((3, 3), np.uint8))           # no black border pixels
+        mask = cv2.warpPerspective(cover, M, (self.W, self.H), flags=cv2.INTER_NEAREST, borderValue=0)
+        ring = np.zeros_like(mask)
+        c = tuple(int(v) for v in np.round(self.px(g.camera_enu_m[:2])[0]))
+        cv2.circle(ring, c, int(round(r_max * self.s)), 255, -1, cv2.LINE_AA)
+        if r_min > 0:
+            cv2.circle(ring, c, int(round(r_min * self.s)), 0, -1, cv2.LINE_AA)
+        mask = cv2.min(mask, ring)
         mask[:40] = 0
         if alpha >= 1.0:
             np.copyto(target, warped, where=mask[..., None] > 127)
@@ -228,13 +292,17 @@ class MapPanel:
         fp = clipped_footprint(g, self.R) if g is not None else None
         small = cv2.resize(frame_bgr, self.proc, interpolation=cv2.INTER_AREA)
         if fp is not None and add_to_mosaic:
-            # only the near part of each frame: far, oblique ground smears tall objects into streaks
-            near = clipped_footprint(g, min(self.R, 1.5 * max(g.camera_enu_m[2], 1.0)))
-            self.drape(self.mosaic, small, g, near, alpha=0.85)
+            # only the nearest band of ground each frame sees: far, oblique ground smears tall
+            # objects into streaks. A near-level camera sees no ground close by, so the band
+            # starts at the nearest visible ground.
+            d0 = near_range_m(g)
+            r = min(self.R, max(1.5 * max(g.camera_enu_m[2], 1.0), 1.5 * d0))
+            if r > d0:
+                self.drape(self.mosaic, small, g, r, alpha=0.85)
         # dim the mosaic so the live frame stands out
         img = cv2.addWeighted(img, 0.7, self.base, 0.3, 0)
         if fp is not None:
-            self.drape(img, small, g, fp)
+            self.drape(img, small, g, self.R)
         tp = np.round(self.track_px).astype(np.int32)
         cv2.polylines(img, [tp], False, (95, 95, 100), 2, cv2.LINE_AA)
         if i_seq > 1:
@@ -254,6 +322,12 @@ class MapPanel:
             cv2.fillPoly(img, [np.round(tri).astype(np.int32)], ACCENT, cv2.LINE_AA)
             cv2.polylines(img, [np.round(tri).astype(np.int32)], True, (255, 255, 255), 1, cv2.LINE_AA)
         img[:40] = BG
+        if self.attribution:
+            text.draw(img, [(self.W - 8 - 7 * len(self.attribution), self.H - 20, self.attribution, (230, 230, 230))], 12)
+        if self.note:
+            w = 8 * len(self.note) + 16
+            cv2.rectangle(img, (self.W - w - 8, self.H - 50), (self.W - 8, self.H - 26), (20, 20, 120), -1)
+            text.draw(img, [(self.W - w, self.H - 47, self.note, (255, 255, 255))], 14)
         text.draw(img, [(14, 9, "Map: track, footprint, draped frames", TEXT), self.scale_label + (TEXT,),
                         self.north_label + (TEXT,)], 18)
         return img
@@ -325,7 +399,8 @@ class Readout:
         img = np.full((self.H, self.W, 3), PANEL, np.uint8)
         img[:40] = BG
         t = self.clip.t_video(i) / 1000.0
-        L = [(14, 9, "drongo", ACCENT), (100, 11, f"camera {self.cam.name}", DIM)]
+        cam = self.cam.name or f"{self.cam.sensor_w_mm:g} mm / {self.cam.focal_mm:g} mm"
+        L = [(14, 9, "drongo", ACCENT), (100, 11, f"camera {cam}", DIM)]
         if p is None:
             L.append((20, 60, "no telemetry at this time", TEXT))
             return text.draw(img, L, 18)
@@ -359,7 +434,8 @@ class Readout:
 def compose(video: Path, camera: CameraModel, out: Path, srt: Optional[Path] = None, size=(1920, 1080),
             start_s: float = 0.0, end_s: Optional[float] = None, offset_ms: float = 0.0,
             max_range_m: float = 600.0, mosaic_every_s: float = 0.5, grid: bool = False,
-            title: Optional[str] = None, proc_w: int = 960, crf: int = 21, progress: bool = True) -> Path:
+            title: Optional[str] = None, proc_w: int = 960, crf: int = 21, progress: bool = True,
+            basemap_source: Optional[str] = "osm", tile_cache: Optional[Path] = None) -> Path:
     clip = Clip(video, srt, camera, offset_ms)
     W, H = size
     vw_w = int(round(W * 2 / 3)) // 2 * 2
@@ -369,11 +445,10 @@ def compose(video: Path, camera: CameraModel, out: Path, srt: Optional[Path] = N
     i1 = min(clip.n, int(round(end_s * clip.fps)) if end_s else clip.n)
     frames = list(range(i0, i1))
     text = Text()
-    mp = MapPanel(clip, (side_w, vh), frames, max_range_m, proc_w)
+    mp = MapPanel(clip, (side_w, vh), frames, max_range_m, proc_w, basemap_source, tile_cache)
     pp = PlotPanel(clip, (vw_w, bot_h), clip.t_tel(i0), clip.t_tel(i1 - 1), text)
     ro = Readout(clip, (side_w, bot_h), camera)
     every = max(1, int(round(mosaic_every_s * clip.fps)))
-    title = title or video.name
     clip.cap.set(cv2.CAP_PROP_POS_FRAMES, i0)
     out = Path(out)
     with VideoWriter(out, W, H, clip.fps, crf=crf) as vw:
@@ -388,10 +463,13 @@ def compose(video: Path, camera: CameraModel, out: Path, srt: Optional[Path] = N
             view = cv2.resize(fr, (fw, fh), interpolation=cv2.INTER_AREA)
             g_view = clip.geometry(i, fw, fh)
             if grid and g_view is not None:
-                view = draw_grid(view, g_view)
+                step, r = grid_spec(g_view)
+                view = draw_grid(view, g_view, step, max_range_m=r)
+                text.draw(view, [(10, fh - 26, f"grid {step:g} m", (0, 255, 255))], 16)
             x0, y0 = (vw_w - fw) // 2, (vh - fh) // 2
             canvas[y0:y0 + fh, x0:x0 + fw] = view
-            text.draw(canvas, [(16, 12, title, (255, 255, 255))], 20)
+            if title:
+                text.draw(canvas, [(16, 12, title, (255, 255, 255))], 20)
             g = clip.geometry(i, *mp.proc)
             seq = int(np.searchsorted(clip.t, clip.t_tel(i)))
             canvas[:vh, vw_w:] = mp.render(seq, fr, g, text, add_to_mosaic=(k % every == 0))
@@ -410,6 +488,8 @@ def main(argv=None):
     ap.add_argument("--video", type=Path, required=True)
     ap.add_argument("--srt", type=Path, help="SRT sidecar (default: next to the video, else embedded telemetry)")
     ap.add_argument("--camera", default="equiv_24mm", help=f"preset: {CameraModel.presets()}")
+    ap.add_argument("--sensor-w-mm", type=float, help="custom camera: sensor width (with --focal-mm)")
+    ap.add_argument("--focal-mm", type=float, help="custom camera: focal length")
     ap.add_argument("--out", type=Path, help="default: <video>_composite.mp4 next to the video")
     ap.add_argument("--size", default="1920x1080", help="output WxH")
     ap.add_argument("--start", type=float, default=0.0, help="seconds")
@@ -418,15 +498,24 @@ def main(argv=None):
                     help="shift telemetry by this much (e.g. the sync offset from run_video)")
     ap.add_argument("--max-range", type=float, default=600.0, help="cut footprints at this ground range (m)")
     ap.add_argument("--mosaic-every", type=float, default=0.5, help="add a draped frame to the map every N s; 0 = off")
-    ap.add_argument("--grid", action="store_true", help="overlay a 10 m ground grid on the video")
-    ap.add_argument("--title", help="caption over the video (default: file name)")
+    ap.add_argument("--grid", action="store_true", help="overlay a ground grid on the video (10 m; coarser and range-limited on near-level views)")
+    ap.add_argument("--basemap", choices=["osm", "esri", "none"], default="osm",
+                    help="map background: osm = OpenStreetMap (default), esri = Esri World Imagery satellite "
+                         "(not cached; personal checks only, not for publication), none = plain; use none for "
+                         "synthetic clips, whose coordinates are made up")
+    ap.add_argument("--basemap-url", help="custom XYZ tile URL template with {z} {x} {y} (overrides --basemap)")
+    ap.add_argument("--tile-cache", type=Path, help="tile cache folder (default ~/.cache/drongo/tiles)")
+    ap.add_argument("--title", help="caption over the video (default: none)")
     ap.add_argument("--crf", type=int, default=21)
     a = ap.parse_args(argv)
     w, h = (int(v) for v in a.size.lower().split("x"))
     out = a.out or a.video.with_name(a.video.stem + "_composite.mp4")
     every = a.mosaic_every if a.mosaic_every > 0 else 1e9
-    compose(a.video, CameraModel.preset(a.camera), out, a.srt, (w, h), a.start, a.end, a.offset_ms,
-            a.max_range, every, a.grid, a.title, crf=a.crf)
+    cam = (CameraModel(a.sensor_w_mm, a.focal_mm) if a.sensor_w_mm and a.focal_mm
+           else CameraModel.preset(a.camera))
+    compose(a.video, cam, out, a.srt, (w, h), a.start, a.end, a.offset_ms,
+            a.max_range, every, a.grid, a.title, crf=a.crf, basemap_source=a.basemap_url or a.basemap,
+            tile_cache=a.tile_cache)
     print(f"wrote {out}")
 
 

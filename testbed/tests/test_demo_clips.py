@@ -209,7 +209,7 @@ def test_composite_video_has_every_frame(tmp_path, telemetry):
     demo_main(["--terrain", "nature", "--flight", "survey", "--duration-s", "1.5", "--size", "320x180",
                "--terrain-res-m", "0.4", "--terrain-half-m", "120", "--telemetry", telemetry, "--out", str(tmp_path)])
     src = tmp_path / telemetry / "nature_survey.mp4"
-    out = compose(src, CAM, tmp_path / "composite.mp4", size=(960, 540), progress=False)
+    out = compose(src, CAM, tmp_path / "composite.mp4", size=(960, 540), progress=False, basemap_source=None)
     cap = cv2.VideoCapture(str(out))
     assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == 45
     assert (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))) == (960, 540)
@@ -218,3 +218,58 @@ def test_composite_video_has_every_frame(tmp_path, telemetry):
     assert ok
     map_panel = f[30:360, 640:]                                       # draped frame + track on the map
     assert map_panel.std() > 15
+
+
+def test_basemap_tiles_are_placed_where_the_local_frame_says(tmp_path):
+    """Offline XYZ tiles with a red dot at a known lat/lon: the dot must land on the
+    map panel where the panel's metre grid puts that point."""
+    import math
+    from drongo import LocalFrame
+    from testbed.harness import basemap
+    fr = LocalFrame(42.2128, -71.3380)
+    target_en = np.array([[120.0, -75.0]])
+    lat, lon = fr.to_wgs84(target_en)[0]
+    s = 0.8                                                                  # px per metre
+    A = np.array([[s, 0, 320.0], [0, -s, 300.0], [0, 0, 1.0]])
+    z_expect = int(math.ceil(math.log2(156543.034 * math.cos(math.radians(42.2)) / (1 / s))))
+    gx, gy = basemap.merc_px(lat, lon, z_expect)
+    root = tmp_path / "tiles"
+    for tx in range(int(gx // 256) - 3, int(gx // 256) + 4):
+        for ty in range(int(gy // 256) - 3, int(gy // 256) + 4):
+            t = np.full((256, 256, 3), 200, np.uint8)
+            if tx == int(gx // 256) and ty == int(gy // 256):
+                cv2.circle(t, (int(gx % 256), int(gy % 256)), 4, (0, 0, 255), -1)
+            (root / str(z_expect) / str(tx)).mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(root / str(z_expect) / str(tx) / f"{ty}.png"), t)
+    img, _, _ = basemap.render(fr, A, (640, 600), (root.as_uri() + "/{z}/{x}/{y}.png"), cache=tmp_path / "cache")
+    assert img is not None
+    red = (img[..., 2] > 150) & (img[..., 0] < 80)
+    ys, xs = np.nonzero(red)
+    expect = (A @ [target_en[0, 0], target_en[0, 1], 1.0])[:2]
+    assert np.hypot(xs.mean() - expect[0], ys.mean() - expect[1]) < 2.0
+
+
+def test_esri_tiles_are_never_written_to_disk(tmp_path, monkeypatch):
+    from drongo import LocalFrame
+    from testbed.harness import basemap
+    tile = cv2.imencode(".png", np.full((256, 256, 3), 90, np.uint8))[1].tobytes()
+
+    class Resp:
+        def read(self):
+            return tile
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    calls = []
+    monkeypatch.setattr(basemap.urllib.request, "urlopen", lambda req, timeout: calls.append(req.full_url) or Resp())
+    A = np.array([[0.8, 0, 320.0], [0, -0.8, 300.0], [0, 0, 1.0]])
+    fr = LocalFrame(42.2128, -71.3380)
+    img, attribution, note = basemap.render(fr, A, (640, 600), "esri", cache=tmp_path / "cache")
+    assert img is not None and calls and "Esri" in attribution and "not for publication" in note
+    assert not (tmp_path / "cache").exists()                                 # nothing stored
+    img, attribution, note = basemap.render(fr, A, (640, 600), "osm", cache=tmp_path / "cache")
+    assert note == "" and any((tmp_path / "cache" / "osm").rglob("*.png"))   # OSM is cached

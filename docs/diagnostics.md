@@ -101,12 +101,19 @@ Writes `<clip>_composite.mp4` (1920x1080 by default), every panel synchronised t
 | Panel | Shows |
 |---|---|
 | Video | the input clip; `--grid` overlays a 10 m ground grid projected from the telemetry |
-| Map | north-up, in metres from the first position (no basemap): flight path with the flown part highlighted, the drone and its heading, view lines to the footprint corners, the current frame draped inside its footprint, and a mosaic of earlier frames (`--mosaic-every`, near part of each frame only) |
+| Map | north-up, in metres, over web-map tiles (`--basemap osm` OpenStreetMap, `esri` Esri World Imagery satellite, or `none`; `--basemap-url` for other XYZ tiles): flight path with the flown part highlighted, the drone and its heading, view lines to the footprint corners, the current frame draped inside its footprint, and a mosaic of earlier frames (`--mosaic-every`, near part of each frame only) |
 | Plots | altitude, ground speed, gimbal pitch and yaw over the clip, with a cursor at the current frame |
 | Readout | time, position, altitude, speed, gimbal angles, centre GSD at the video's resolution, footprint area, a compass |
 
 The grid staying on the ground and the draped frames lining up with each other are a direct visual
-check of the telemetry, the camera model and the sync. `--start` / `--end` cut a section, and
+check of the telemetry, the camera model and the sync. Over satellite imagery (`--basemap esri`) the draped frames
+should also line up with the imagery, which checks absolute position and heading. Tiles need
+internet access; without it the map is drawn without a background. OpenStreetMap tiles are cached in
+`~/.cache/drongo/tiles` (light, cached, attributed use is what OpenStreetMap allows). Esri tiles are
+fetched for each run and never stored, because Esri's terms forbid keeping them offline outside its
+own tools; the map is then marked "Esri imagery: personal checks only, not for publication", since
+the imagery is not licensed for commercial use or redistribution. Use OpenStreetMap for anything you
+publish. The provider's attribution is always shown on the map. Use `--basemap none` for synthetic clips: their coordinates are made up. `--start` / `--end` cut a section, and
 `--offset-ms` applies a sync correction (e.g. the best offset reported by `run_video`). Rendering
 runs at about 10 frames per second.
 

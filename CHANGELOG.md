@@ -10,6 +10,10 @@ and the project uses [Semantic Versioning](https://semver.org/) (pre-1.0: minor 
   realistic survey / orbit / cruise / hover-pan flights, 3D buildings, trees and cars with sun
   shadows, colour rendering with sky and haze,
   H.264 output with an SRT sidecar or embedded DJI telemetry, and a ground-truth file per clip.
+- `testbed.synth.from_overlay`: clean clips with DJI telemetry from footage with a burnt-in telemetry
+  HUD (OCR with consistency and redundancy checks, HUD cropped away, camera of the crop).
+  Overlays without camera angles (`dashware_bottom` layout): pitch and roll from the horizon,
+  focal length calibrated from turns, physical rate gate against persistent misreads, `--start/--end`.
 - `testbed.harness.composite`: one video with the input clip, a synchronised map (track, footprint,
   draped frames) and telemetry plots and readout, for any clip with telemetry.
 - `testbed.run_all --demo-dir`: checks every demo clip and compares its telemetry with the ground

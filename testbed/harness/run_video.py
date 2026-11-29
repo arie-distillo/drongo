@@ -56,17 +56,27 @@ def telemetry_sanity(track, frame) -> dict:
     }
 
 
-def draw_grid(img, g, step_m=10.0, color=(0, 255, 255)):
+def draw_grid(img, g, step_m=10.0, color=(0, 255, 255), max_range_m=None):
+    """Ground grid drawn into the picture through drongo's projection.
+    With max_range_m, only lines within that ground distance of the drone."""
     out = img.copy() if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     fp = g.footprint()
     if fp is None:
         return out
-    c = fp.corners_en
-    e0, n0 = np.floor(c.min(0) / step_m) * step_m
-    e1, n1 = np.ceil(c.max(0) / step_m) * step_m
+    c = np.asarray(fp.corners_en, float)
+    lo, hi = c.min(0), c.max(0)
+    o = g.camera_enu_m[:2]
+    if max_range_m:
+        lo, hi = np.maximum(lo, o - max_range_m), np.minimum(hi, o + max_range_m)
+        if np.any(hi <= lo):
+            return out
+    e0, n0 = np.floor(lo / step_m) * step_m
+    e1, n1 = np.ceil(hi / step_m) * step_m
     def poly(pts):
         uv = g.en_to_pixel(pts)
         ok = np.all(np.isfinite(uv), axis=1)
+        if max_range_m:
+            ok &= np.linalg.norm(pts - o, axis=1) <= max_range_m
         for a, b, oa, ob in zip(uv[:-1], uv[1:], ok[:-1], ok[1:]):
             if oa and ob:
                 cv2.line(out, tuple(np.int32(a)), tuple(np.int32(b)), color, 1, cv2.LINE_AA)
